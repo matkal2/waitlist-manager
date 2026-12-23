@@ -59,6 +59,14 @@ function typeBadge(type: string): string {
 export const isAutoMoveOut = (change: Pick<AccountingParkingChange, 'submitter'>) =>
   change.submitter === AUTO_MOVEOUT_SUBMITTER;
 
+export interface ProratedAmount {
+  amount: number;
+  days: number;
+  daysInMonth: number;
+}
+
+const roundCents = (value: number) => Math.round(value * 100) / 100;
+
 export function computeAmountChange(
   change: Pick<AccountingParkingChange, 'type' | 'primary_space' | 'transfer_to_space'>,
   spotPrices?: Map<string, number>
@@ -86,6 +94,43 @@ export function computeAmountChange(
   return null;
 }
 
+export function computeProratedAmount(
+  change: Pick<AccountingParkingChange, 'type' | 'primary_space' | 'transfer_to_space' | 'effective_date'>,
+  spotPrices?: Map<string, number>
+): ProratedAmount | null {
+  if (!spotPrices || spotPrices.size === 0 || !change.effective_date) return null;
+  const lowerType = change.type.toLowerCase();
+  // Terminations are charged through the end of the month (no proration).
+  if (lowerType === 'termination') return null;
+
+  const [year, month, day] = change.effective_date.slice(0, 10).split('-').map(Number);
+  if (!year || !month || !day || month < 1 || month > 12) return null;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day <= 1 || day > daysInMonth) return null;
+
+  const days = daysInMonth - day + 1;
+  const lookup = (space: string | null | undefined) => {
+    if (!space) return undefined;
+    return spotPrices.get(space.trim().toLowerCase());
+  };
+  const primaryPrice = lookup(change.primary_space);
+
+  if (lowerType === 'transfer') {
+    const transferPrice = lookup(change.transfer_to_space);
+    if (primaryPrice === undefined || transferPrice === undefined || transferPrice === primaryPrice) return null;
+    const proratedOld = roundCents((primaryPrice * days) / daysInMonth);
+    const proratedNew = roundCents((transferPrice * days) / daysInMonth);
+    return { amount: roundCents(proratedNew - proratedOld), days, daysInMonth };
+  }
+
+  if (lowerType === 'add' || lowerType === 'new lease signed') {
+    if (primaryPrice === undefined || primaryPrice === 0) return null;
+    return { amount: roundCents((primaryPrice * days) / daysInMonth), days, daysInMonth };
+  }
+
+  return null;
+}
+
 function formatMoney(amount: number): string {
   const abs = Math.abs(amount);
   return Number.isInteger(abs)
@@ -93,17 +138,22 @@ function formatMoney(amount: number): string {
     : abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function renderAmountChange(delta: number | null): string {
+function renderAmountChange(delta: number | null, prorated: ProratedAmount | null): string {
   if (delta === null || Number.isNaN(delta)) {
     return '<span style="color: #9ca3af;">&mdash;</span>';
   }
-  if (delta > 0) {
-    return `<span style="color: #166534; font-weight: 600;">+$${formatMoney(delta)}/mo</span>`;
-  }
-  if (delta < 0) {
-    return `<span style="color: #991b1b; font-weight: 600;">-$${formatMoney(delta)}/mo</span>`;
-  }
-  return '<span style="color: #6b7280; font-weight: 500;">$0/mo</span>';
+  const monthlyHtml =
+    delta > 0
+      ? `<span style="color: #166534; font-weight: 600;">+$${formatMoney(delta)}/mo</span>`
+      : delta < 0
+        ? `<span style="color: #991b1b; font-weight: 600;">-$${formatMoney(delta)}/mo</span>`
+        : '<span style="color: #6b7280; font-weight: 500;">$0/mo</span>';
+
+  if (!prorated) return `<div>${monthlyHtml}</div>`;
+
+  const sign = prorated.amount > 0 ? '+' : prorated.amount < 0 ? '-' : '';
+  const proratedText = `${sign}$${formatMoney(prorated.amount)} prorated (${prorated.days}/${prorated.daysInMonth} days)`;
+  return `<div>${monthlyHtml}</div><div style="font-size: 11px; color: #6b7280; margin-top: 2px;">${proratedText}</div>`;
 }
 
 // parking_changes stores "Property: <name>. <notes>" or "Property: <name>" in other_notes;
@@ -121,6 +171,7 @@ function renderChangeRow(change: AccountingParkingChange, spotPrices?: Map<strin
       : escapeHtml(change.primary_space);
 
   const amountDelta = computeAmountChange(change, spotPrices);
+  const proratedAmount = computeProratedAmount(change, spotPrices);
   const tenantMeta = [change.tenant_unit, change.tenant_code].filter(Boolean).map(escapeHtml).join(' &middot; ');
   const notes = cleanNotes(change.other_notes);
   const submittedLabel = autoMoveOut
@@ -141,7 +192,7 @@ function renderChangeRow(change: AccountingParkingChange, spotPrices?: Map<strin
         ${spaceDisplay}
       </td>
       <td style="padding: 14px 12px; border-top: 1px solid #e5e7eb; vertical-align: top; font-size: 13px; white-space: nowrap;">
-        ${renderAmountChange(amountDelta)}
+        ${renderAmountChange(amountDelta, proratedAmount)}
       </td>
       <td style="padding: 14px 12px; border-top: 1px solid #e5e7eb; vertical-align: top; font-size: 13px; color: #111827; white-space: nowrap;">
         ${escapeHtml(formatDay(change.effective_date))}
