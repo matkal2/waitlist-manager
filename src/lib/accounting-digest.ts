@@ -7,11 +7,42 @@ import {
 } from '@/lib/accounting-digest-email';
 
 const FROM = 'Highpoint Living Hub <noreply@hpvgproperties.com>';
+const PARKING_SPREADSHEET_ID = '1w78XH8yuyuoZm_l1PtHIFzXygwEjS56lV0rZwEQvNwM';
 
 export const DEFAULT_ACCOUNTING_RECIPIENTS = [
   'Acomet@hpvgproperties.com',
   'jhutchison@hpvgproperties.com',
 ];
+
+// Fetches final monthly prices (Import tab column I) keyed by lowercased full space code
+export async function fetchSpotPricesFromSheet(): Promise<Map<string, number>> {
+  const prices = new Map<string, number>();
+  const url = `https://docs.google.com/spreadsheets/d/${PARKING_SPREADSHEET_ID}/gviz/tq?tqx=out:json&sheet=Import`;
+  const response = await fetch(url, { cache: 'no-store' });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch Import tab (${response.status})`);
+  }
+  const text = await response.text();
+  const jsonStr = text.replace(/^[^(]*\(/, '').replace(/\);?$/, '');
+  const data = JSON.parse(jsonStr);
+  const rows = (data?.table?.rows || []).slice(2);
+
+  for (const row of rows) {
+    const cells = row?.c;
+    if (!cells) continue;
+    const type = cells[1]?.v || '';
+    if (type.toString().toLowerCase() !== 'parking') continue;
+    const fullSpaceCode = (cells[4]?.v?.toString() || cells[4]?.f || '').trim();
+    if (!fullSpaceCode) continue;
+    const rawPrice = cells[8]?.v;
+    const price = typeof rawPrice === 'number' ? rawPrice : Number(rawPrice);
+    if (!Number.isNaN(price)) {
+      prices.set(fullSpaceCode.toLowerCase(), price);
+    }
+  }
+
+  return prices;
+}
 
 export function getAccountingRecipients(): string[] {
   const configured = process.env.ACCOUNTING_DIGEST_RECIPIENTS;
@@ -71,8 +102,15 @@ export async function runAccountingDigest(): Promise<AccountingDigestResult> {
     };
   }
 
+  let spotPrices: Map<string, number> | undefined;
+  try {
+    spotPrices = await fetchSpotPricesFromSheet();
+  } catch (priceError) {
+    console.error('[Accounting digest] Failed to fetch spot prices from Import tab:', priceError);
+  }
+
   const autoMoveOuts = changes.filter(isAutoMoveOut).length;
-  const { subject, html } = buildAccountingDigestEmail(changes);
+  const { subject, html } = buildAccountingDigestEmail(changes, new Date(), spotPrices);
   const resend = new Resend(process.env.RESEND_API_KEY);
 
   const { data: sendData, error: sendError } = await resend.emails.send({

@@ -59,6 +59,53 @@ function typeBadge(type: string): string {
 export const isAutoMoveOut = (change: Pick<AccountingParkingChange, 'submitter'>) =>
   change.submitter === AUTO_MOVEOUT_SUBMITTER;
 
+export function computeAmountChange(
+  change: Pick<AccountingParkingChange, 'type' | 'primary_space' | 'transfer_to_space'>,
+  spotPrices?: Map<string, number>
+): number | null {
+  if (!spotPrices || spotPrices.size === 0) return null;
+  const lookup = (space: string | null | undefined) => {
+    if (!space) return undefined;
+    return spotPrices.get(space.trim().toLowerCase());
+  };
+
+  const lowerType = change.type.toLowerCase();
+  const primaryPrice = lookup(change.primary_space);
+
+  if (lowerType === 'transfer') {
+    const transferPrice = lookup(change.transfer_to_space);
+    if (primaryPrice === undefined || transferPrice === undefined) return null;
+    return transferPrice - primaryPrice;
+  }
+  if (lowerType === 'termination') {
+    return primaryPrice === undefined ? null : -primaryPrice;
+  }
+  if (lowerType === 'add' || lowerType === 'new lease signed') {
+    return primaryPrice === undefined ? null : primaryPrice;
+  }
+  return null;
+}
+
+function formatMoney(amount: number): string {
+  const abs = Math.abs(amount);
+  return Number.isInteger(abs)
+    ? abs.toLocaleString('en-US')
+    : abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function renderAmountChange(delta: number | null): string {
+  if (delta === null || Number.isNaN(delta)) {
+    return '<span style="color: #9ca3af;">&mdash;</span>';
+  }
+  if (delta > 0) {
+    return `<span style="color: #166534; font-weight: 600;">+$${formatMoney(delta)}/mo</span>`;
+  }
+  if (delta < 0) {
+    return `<span style="color: #991b1b; font-weight: 600;">-$${formatMoney(delta)}/mo</span>`;
+  }
+  return '<span style="color: #6b7280; font-weight: 500;">$0/mo</span>';
+}
+
 // parking_changes stores "Property: <name>. <notes>" or "Property: <name>" in other_notes;
 // strip that redundant prefix when tenant_unit already includes the property name.
 function cleanNotes(notes: string | null | undefined): string {
@@ -66,13 +113,14 @@ function cleanNotes(notes: string | null | undefined): string {
   return notes.replace(/^Property:\s*[^.]+\.?\s*/i, '').trim();
 }
 
-function renderChangeRow(change: AccountingParkingChange): string {
+function renderChangeRow(change: AccountingParkingChange, spotPrices?: Map<string, number>): string {
   const autoMoveOut = isAutoMoveOut(change);
   const spaceDisplay =
     change.type.toLowerCase() === 'transfer' && change.transfer_to_space
       ? `${escapeHtml(change.primary_space)} &rarr; ${escapeHtml(change.transfer_to_space)}`
       : escapeHtml(change.primary_space);
 
+  const amountDelta = computeAmountChange(change, spotPrices);
   const tenantMeta = [change.tenant_unit, change.tenant_code].filter(Boolean).map(escapeHtml).join(' &middot; ');
   const notes = cleanNotes(change.other_notes);
   const submittedLabel = autoMoveOut
@@ -92,6 +140,9 @@ function renderChangeRow(change: AccountingParkingChange): string {
       <td style="padding: 14px 12px; border-top: 1px solid #e5e7eb; vertical-align: top; font-size: 13px; color: #111827; font-weight: 500;">
         ${spaceDisplay}
       </td>
+      <td style="padding: 14px 12px; border-top: 1px solid #e5e7eb; vertical-align: top; font-size: 13px; white-space: nowrap;">
+        ${renderAmountChange(amountDelta)}
+      </td>
       <td style="padding: 14px 12px; border-top: 1px solid #e5e7eb; vertical-align: top; font-size: 13px; color: #111827; white-space: nowrap;">
         ${escapeHtml(formatDay(change.effective_date))}
       </td>
@@ -104,7 +155,8 @@ function renderChangeRow(change: AccountingParkingChange): string {
 
 export function buildAccountingDigestEmail(
   changes: AccountingParkingChange[],
-  reportDate: Date = new Date()
+  reportDate: Date = new Date(),
+  spotPrices?: Map<string, number>
 ): { subject: string; html: string } {
   const dateLabel = reportDate.toLocaleDateString('en-US', {
     month: 'short',
@@ -164,12 +216,13 @@ export function buildAccountingDigestEmail(
               <th style="padding: 10px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280;">Type</th>
               <th style="padding: 10px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280;">Tenant</th>
               <th style="padding: 10px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280;">Space</th>
+              <th style="padding: 10px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280; white-space: nowrap;">Amount Change</th>
               <th style="padding: 10px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280;">Effective</th>
               <th style="padding: 10px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: #6b7280;">Submitted / Notes</th>
             </tr>
           </thead>
           <tbody>
-            ${changes.map(renderChangeRow).join('')}
+            ${changes.map(c => renderChangeRow(c, spotPrices)).join('')}
           </tbody>
         </table>
       </div>
